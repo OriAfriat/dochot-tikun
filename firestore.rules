@@ -1,0 +1,56 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signedIn() { return request.auth != null; }
+    function cfgPath() { return /databases/$(database)/documents/private/config; }
+    function isMember() { return signedIn() && exists(/databases/$(database)/documents/members/$(request.auth.uid)); }
+    function isAdmin() { return signedIn() && exists(cfgPath()) && get(cfgPath()).data.ownerUid == request.auth.uid; }
+
+    // Company code + owner. Nobody but the owner can read it.
+    match /private/config {
+      allow read: if isAdmin();
+      allow create: if signedIn() && !exists(cfgPath())
+                    && request.resource.data.ownerUid == request.auth.uid
+                    && request.resource.data.code is string && request.resource.data.code.size() >= 6;
+      allow update: if isAdmin()
+                    && request.resource.data.ownerUid == resource.data.ownerUid
+                    && request.resource.data.code is string && request.resource.data.code.size() >= 6;
+      allow delete: if false;
+    }
+
+    // Tells the app whether first-time setup was already done.
+    match /public/setup {
+      allow read: if signedIn();
+      allow create: if signedIn() && getAfter(cfgPath()).data.ownerUid == request.auth.uid;
+      allow update, delete: if false;
+    }
+
+    // People allowed in. Joining needs the current company code.
+    match /members/{uid} {
+      allow read: if isMember();
+      allow create: if signedIn() && uid == request.auth.uid
+                    && request.resource.data.code == getAfter(cfgPath()).data.code
+                    && (request.resource.data.role == 'worker'
+                        || getAfter(cfgPath()).data.ownerUid == request.auth.uid);
+      allow update: if signedIn() && uid == request.auth.uid
+                    && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['name']);
+      allow delete: if isAdmin() && uid != request.auth.uid;
+    }
+
+    // Reports are never deleted - they stay as a permanent archive.
+    match /reports/{id} {
+      allow read, create, update: if isMember();
+      allow delete: if false;
+    }
+
+    // Uploaded photos and PDFs, stored in pieces. Never changed or deleted.
+    match /blobs/{id} {
+      allow read, create: if isMember();
+      allow update, delete: if false;
+      match /c/{part} {
+        allow read, create: if isMember();
+        allow update, delete: if false;
+      }
+    }
+  }
+}
